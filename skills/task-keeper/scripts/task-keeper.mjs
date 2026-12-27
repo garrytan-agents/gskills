@@ -1,471 +1,549 @@
 #!/usr/bin/env node
 /**
- * task-keeper: nothing a task made is thrown away before a copy that was read
- * back and compared with the disk exists, and every task leaves a METHOD.md
- * saying what was done, why, from what, and how to do it again.
+ * task-keeper: every task leaves a written method behind, and a work file is
+ * deleted only while a copy with the same bytes exists.
  *
- *   start <name> "<what was asked>"   make a tracked folder with a METHOD.md to fill in
- *   finish <name>                     refuse until METHOD.md is filled in, then copy now
- *   backup [<name>]                   copy and check what is not covered yet
- *   prune   (paths on stdin)          delete only files with a checked, current copy
- *   status [--check]                  what is kept, what is missing, and whether the last run was clean
- *   find <words>                      look through old tasks and their methods
- *   restore <name> [--to <dir>]       put a checked copy back on disk
- *   allow-delete on|off               let prune delete at all; off until you turn it on
+ *   start <name> "<what was asked>"  make a work folder with a METHOD.md to fill in
+ *   finish <name>                    check METHOD.md, copy the folder, read every copy back
+ *   backup [<name> ...]              copy what has no copy yet
+ *   find [<words>]                   search the methods of earlier tasks
+ *   status                           what has a copy, what has none, and why
+ *   restore <name> [--to <folder>]   put copies back; never writes over a file
+ *   allow-delete on|off              off until a person wants it on
+ *   prune <name> ...                 delete a finished task's files that have a copy
  *
- * A copy counts only after it was read again and compared, byte for byte, with
- * the file on disk. Storage offline or a mismatch means nothing may be deleted.
+ * TASK_KEEPER_HOME    records and methods, default ~/.task-keeper
+ * TASK_KEEPER_ROOT    the work folder, default ~/.task-keeper/work
+ * TASK_KEEPER_COPIES  where copies go, default ~/.task-keeper/copies
  *
- * TASK_KEEPER_HOME         ledger, staging, default ~/.task-keeper
- * TASK_KEEPER_ROOT         the folder tasks work in, default $TMPDIR/task-keeper
- * TASK_KEEPER_BACKUP_DIR   where copies go, default $HOME/.task-keeper/copies
- * TASK_KEEPER_STORAGE      "folder" (default) or "s3" (uses the brain-storage store script)
- * TASK_KEEPER_PREFIX       top-level folder for copy keys, default "tasks"
- * TASK_KEEPER_IDLE_DAYS    days a file must be quiet before a run copies it, default 0
- * TASK_KEEPER_QUIET_MINUTES  minutes a task must be quiet before a run copies it, default 0
+ * There is no lock. Records are only ever added, one line per copied file, and
+ * prune trusts no record: it compares the file and its copy again, then deletes.
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-
-const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
-// The bucket path reuses the brain-storage uploader, so one set of settings covers both.
-const STORE = path.join(SKILL_DIR, '..', '..', 'brain-storage', 'scripts', 'store.mjs');
 
 const HOME = path.resolve(process.env.TASK_KEEPER_HOME || path.join(os.homedir(), '.task-keeper'));
-const ROOT = path.resolve(process.env.TASK_KEEPER_ROOT || path.join(os.tmpdir(), 'task-keeper'));
-const BACKUP_DIR = path.resolve(process.env.TASK_KEEPER_BACKUP_DIR || path.join(HOME, 'copies'));
-const STORAGE = (process.env.TASK_KEEPER_STORAGE || 'folder').toLowerCase();
-const PREFIX = process.env.TASK_KEEPER_PREFIX || 'tasks';
-const IDLE_DAYS = Number(process.env.TASK_KEEPER_IDLE_DAYS ?? 0);
-const QUIET_MINUTES = Number(process.env.TASK_KEEPER_QUIET_MINUTES ?? 0);
+let ROOT = path.resolve(process.env.TASK_KEEPER_ROOT || path.join(HOME, 'work'));
+let COPIES = path.resolve(process.env.TASK_KEEPER_COPIES || path.join(HOME, 'copies'));
+const LEDGER = path.join(HOME, 'ledger.jsonl');
+const METHODS = path.join(HOME, 'methods');
+const SWITCH = path.join(HOME, 'delete-enabled');
+const MOVING = '.task-keeper-deleting';
 const TODO = 'FILL THIS IN';
-const LEDGER = path.join(HOME, 'ledger.json');
+const CHUNK = 1 << 20;
+const LOOK_INSIDE_MAX = 200 * CHUNK;
 
-// Packages and build caches can be downloaded or built again, so they are never copied and may expire.
-const RECREATABLE = /(^|\/)(node_modules|__pycache__|\.venv|venv|\.pytest_cache|\.ruff_cache|\.mypy_cache|\.turbo|\.next\/cache|\.npm|\.pnpm-store|pnpm-store|\.bun\/install|uv-?cache|\.cache\/(uv|pip|huggingface)|node-compile-cache)(\/|$)/;
-const IGNORE = /(\.lock|\.pid|\.sock)$/;
-// Keys and logins are never copied. They stay on disk and are listed by "status".
-const SECRET_NAME = /(^|\/)(\.env(\.(?!example|sample|template)[^/]*)?|[^/]*env\.sh|id_(rsa|ed25519|ecdsa)|[^/]*\.(pem|p12|pfx|key|keychain-db)|\.netrc|\.git-credentials|\.pgpass|(credentials?|client_secret|secrets?|tokens?|cookies?|auth)[^/]*\.(json|txt|sqlite|db)|Cookies|Login Data)$/i;
-const SECRET_TEXT = /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----\s+[A-Za-z0-9+/=]{30}|sk-(?:ant-|proj-)[A-Za-z0-9_-]{40,}|\bgh[pousr]_[A-Za-z0-9]{36}|\bAKIA[0-9A-Z]{16}\b|\bxox[abp]-\d{8,}-[A-Za-z0-9-]{20,}/;
+const HEADINGS = {
+  'What came out': 'the finished files and where they went',
+  'Why this way': 'the choices that mattered and what was rejected',
+  'Where everything came from': 'inputs, links and versions; never keys or passwords',
+  'How to do it again': 'the exact steps and commands, in order',
+  'How it was checked': 'what was tested and what the result was',
+  'What did not work': 'dead ends and what is still open',
+};
+
+const REBUILT = /^(node_modules|__pycache__|\.?venv|\.(pytest|ruff|mypy)_cache|\.turbo|\.npm|\.pnpm-store|\.cache|\.git|\.hg|\.svn)$/;
+const KEY_NAME = new RegExp('^(' + [
+  String.raw`\.env(?!\.(example|sample|template)$)(\..*)?`, String.raw`.+\.env`, String.raw`.*env\.sh`,
+  String.raw`\.(ssh|aws|azure|gnupg|kube|docker|gcloud|netrc|pgpass|npmrc|pypirc|git-credentials|htpasswd|boto|s3cfg|my\.cnf)`, '_netrc', 'kubeconfig',
+  String.raw`id_(rsa|dsa|ecdsa|ed25519)[^.]*`, String.raw`wallet\.dat`, 'login data.*',
+  String.raw`.*\.(pem|p12|pfx|p8|key|ppk|jks|keystore|kdbx?|ovpn|gpg|pgp|age|keychain(-db)?)`,
+  String.raw`(.*[._ -])?(credentials?|secrets?|passwords?|passwd|api[._ -]?keys?|service[._ -]?account)([._ -].*)?`,
+  String.raw`(tokens?|cookies?|auth)(\.(json|txt|csv|ya?ml|toml|ini|sqlite|db))?`,
+].join('|') + ')$', 'i');
+const KEY_TEXT = new RegExp([
+  '-----BEGIN [A-Z ]*PRIVATE KEY', 'PuTTY-User-Key-File', 'AGE-SECRET-KEY-1',
+  String.raw`\bgh[pousr]_[A-Za-z0-9]{30}`, 'github_pat_[A-Za-z0-9_]{40}', 'glpat-[A-Za-z0-9_-]{20}',
+  String.raw`\bsk-[A-Za-z0-9_-]{32}`, String.raw`\b[sr]k_(live|test)_[A-Za-z0-9]{16}`, String.raw`\bA(KIA|SIA)[0-9A-Z]{16}`,
+  'xox[a-z]-[A-Za-z0-9-]{10}', 'xapp-[A-Za-z0-9-]{20}', 'hooks\\.slack\\.com/services/\\w', 'AIza[0-9A-Za-z_-]{35}', 'ya29\\.[A-Za-z0-9_-]{20}',
+  'npm_[A-Za-z0-9]{36}', 'hf_[A-Za-z0-9]{30}', 'tskey-[a-z]+-[A-Za-z0-9-]{10}', String.raw`SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16}`,
+  String.raw`eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.`, String.raw`\b\d{8,10}:[A-Za-z0-9_-]{35}\b`,
+  String.raw`[a-z]:\/\/(?:(?![\/:@"'])[!-~]){0,80}:(?:(?![\/@"'])[!-~]){3,200}@`, String.raw`[Bb]earer [A-Za-z0-9._~+\/-]{20}`,
+].join('|'));
+const KEY_VALUE = /(pass(?:word|wd|phrase|code)?|pwd|secret|token|(?:api|access|auth|account|private|encryption|signing|license)[_ -]?key|credential)s?["'`]?(?:\s*[:=]>?\s*|\s+is\s+|\s+)["'`]?((?:(?!["'`<>{}()[\],;])[!-~]){6,200})(?![\w.]*\()/gi;
+const NOT_A_VALUE = /^(process|os|env|self|this|config|string|required|optional|undefined|boolean|number|false|return|\$|%|\*+$|\.+$|x+$)/i;
 
 const now = () => new Date().toISOString();
-const slugOk = (s) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(s || '');
-const sha256File = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+const rand = () => crypto.randomBytes(6).toString('hex');
+const isKeyWord = (m) => {
+  if (NOT_A_VALUE.test(m[2])) return false;
+  const mixed = /\d/.test(m[2]) && /[A-Za-z]/.test(m[2]);
+  return /[:=]/.test(m[0].slice(m[1].length, -m[2].length)) ? mixed || /^(pass|pwd)/i.test(m[1]) : mixed;
+};
+const keyInText = (s) => KEY_TEXT.test(s) || [...s.matchAll(KEY_VALUE)].some(isKeyWord);
+const keyInBytes = (b) => {
+  const s = b.toString('latin1');
+  return keyInText(s) || (s.includes('\0') && keyInText(s.replaceAll('\0', '')));
+};
+const lstat = (p) => { try { return fs.lstatSync(p, { bigint: true }); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null; throw e; } };
+const isFolder = (p) => !!lstat(p)?.isDirectory();
+const stamp = (st) => [st.ino, st.size, st.mtimeNs, st.ctimeNs].join('-');
+const taskName = (s) => /^[\p{L}\p{N}_][^/\\\p{C}]{0,79}$/u.test(s || '');
 
-function writeAtomic(file, text, mode) {
-  const tmp = file + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, text, { mode: mode ?? 0o600 });
-  fs.renameSync(tmp, file);
+/* ---------- files ---------- */
+function open(p) {
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+  const st = fs.fstatSync(fd, { bigint: true });
+  if (st.isFile()) return { fd, st };
+  fs.closeSync(fd);
+  throw new Error('not a regular file');
 }
-function load() {
+function fill(fd, buf) {
+  let n = 0;
+  for (let r; n < buf.length && (r = fs.readSync(fd, buf, n, buf.length - n, null)) > 0;) n += r;
+  return n;
+}
+/** Copy to a new file, flush it to disk and return its sha256. Never writes over anything. */
+function copy(from, to) {
+  const a = open(from);
+  let b;
   try {
-    const doc = JSON.parse(fs.readFileSync(LEDGER, 'utf8'));
-    return { tasks: doc.tasks ?? {}, files: doc.files ?? {}, runs: doc.runs ?? [] };
-  } catch {
-    return { tasks: {}, files: {}, runs: [] };
+    fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 });
+    b = fs.openSync(to, 'wx', 0o600 | Number(a.st.mode & 0o100n));
+    const buf = Buffer.alloc(CHUNK);
+    const hash = crypto.createHash('sha256');
+    for (let n; (n = fill(a.fd, buf)) > 0;) {
+      hash.update(buf.subarray(0, n));
+      for (let w = 0; w < n;) w += fs.writeSync(b, buf, w, n - w);
+    }
+    fs.fsyncSync(b);
+    return hash.digest('hex');
+  } catch (e) {
+    if (b !== undefined) fs.rmSync(to, { force: true });
+    throw e;
+  } finally {
+    fs.closeSync(a.fd);
+    if (b !== undefined) fs.closeSync(b);
   }
 }
-/**
- * Write the ledger, after reading it again while holding the lock, so a record
- * another command wrote a moment ago is kept instead of overwritten.
- */
-function save(ledger) {
-  acquireLock();
+/** True only for two different files with the same bytes. */
+function same(p, q) {
+  const a = open(p);
+  let b;
   try {
-    const disk = load();
-    const tasks = {};
-    for (const name of new Set([...Object.keys(disk.tasks), ...Object.keys(ledger.tasks)])) {
-      tasks[name] = { ...(disk.tasks[name] || {}), ...(ledger.tasks[name] || {}) };
+    b = open(q);
+    if (a.st.size !== b.st.size || (a.st.ino === b.st.ino && a.st.dev === b.st.dev)) return false;
+    const [x, y] = [Buffer.alloc(CHUNK), Buffer.alloc(CHUNK)];
+    for (;;) {
+      const n = fill(a.fd, x);
+      if (n !== fill(b.fd, y) || !x.subarray(0, n).equals(y.subarray(0, n))) return false;
+      if (n < CHUNK) return true;
     }
-    const files = { ...disk.files, ...ledger.files };
-    const runs = [];
-    const seen = new Set();
-    for (const r of [...disk.runs, ...ledger.runs]) {
-      const k = JSON.stringify(r);
-      if (seen.has(k)) continue;
-      seen.add(k);
-      runs.push(r);
-    }
-    const merged = { tasks, files, runs: runs.slice(-50) };
-    Object.assign(ledger, merged);
-    fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
-    writeAtomic(LEDGER, JSON.stringify(merged, null, 1));
-  } finally { releaseLock(); }
+  } finally {
+    fs.closeSync(a.fd);
+    if (b) fs.closeSync(b.fd);
+  }
 }
-
-/* ---------------- one command at a time ----------------
- * The ledger is a single file that each command reads, edits and writes back.
- * Two commands running at once would each write their own copy and one record
- * would be lost, so copying, finishing, pruning and starting all take one
- * exclusive lock first, and each of them reads the ledger again once it holds it. */
-const LOCK = path.join(HOME, 'ledger.lock');
-const LOCK_WAIT_MS = Number(process.env.TASK_KEEPER_LOCK_WAIT_SECONDS ?? 120) * 1000;
-const sleep = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* fall through */ } };
-
-function lockHolder() {
-  try { return JSON.parse(fs.readFileSync(LOCK, 'utf8')); } catch { return null; }
-}
-function alive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return false; }
-  // A process that has exited but is not reaped yet still answers signal 0, so its
-  // lock would never look stale. On Linux the state field says whether it is gone.
-  try {
-    const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
-    const state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
-    if (state === 'Z' || state === 'X') return false;
-  } catch { /* not Linux, or the process is gone */ }
+/** Move a file to a free name. False, and nothing moved, when the name is taken. */
+function moveTo(from, to) {
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  try { fs.linkSync(from, to); } catch (e) {
+    const there = lstat(to);
+    if (there && there.ino !== lstat(from)?.ino) return false;
+    if (!there) { fs.renameSync(from, to); return true; }
+  }
+  fs.rmSync(from, { force: true });
   return true;
 }
-let lockDepth = 0;
-function acquireLock() {
-  const mine = lockHolder();
-  if (mine && mine.pid === process.pid) { lockDepth += 1; return; } // finish calls backup
-  fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
-  const until = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      const fd = fs.openSync(LOCK, 'wx', 0o600);
-      try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: now() })); } finally { fs.closeSync(fd); }
-      return;
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-    }
-    const held = lockHolder();
-    let age = 0;
-    try { age = Date.now() - fs.statSync(LOCK).mtimeMs; } catch { /* gone already */ }
-    // A lock whose process is gone, or a lock file left with no readable pid, is stale and may be cleared.
-    if (held ? !alive(held.pid) : age > 5000) { fs.rmSync(LOCK, { force: true }); continue; }
-    if (Date.now() > until) {
-      throw new Error('Another task-keeper command' + (held && held.pid ? ' (pid ' + held.pid + ')' : '') + ' is still holding ' + LOCK + '. Let it finish, then run this again.');
-    }
-    sleep(50);
+function dropEmptyFolders(dir) {
+  if (!isFolder(dir)) return;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) dropEmptyFolders(path.join(dir, e.name));
+  try { fs.rmdirSync(dir); } catch { /* not empty */ }
+}
+function inUse(p) {
+  if (process.platform === 'win32') return false; // Windows refuses to delete an open file
+  if (process.platform !== 'linux') {
+    const r = spawnSync('lsof', ['-t', '--', p], { encoding: 'utf8' });
+    if (r.error || (r.status !== 0 && r.stderr.trim())) throw new Error('cannot tell whether a program still has it open');
+    return !!r.stdout.trim();
   }
+  const me = fs.statSync(p, { bigint: true });
+  for (const pid of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+    let fds = [];
+    try { fds = fs.readdirSync('/proc/' + pid + '/fd'); } catch { continue; }
+    for (const fd of fds) {
+      try { const st = fs.statSync('/proc/' + pid + '/fd/' + fd, { bigint: true }); if (st.ino === me.ino && st.dev === me.dev) return true; } catch { /* closed */ }
+    }
+  }
+  return false;
 }
-function releaseLock() {
-  if (lockDepth > 0) { lockDepth -= 1; return; }
-  const held = lockHolder();
-  if (held && held.pid === process.pid) fs.rmSync(LOCK, { force: true });
+
+/* ---------- keys ---------- */
+/** Why a file must not be copied, or '' when it may be. */
+function keyReason(p, name) {
+  if (KEY_NAME.test(name)) return 'its name looks like a key or login';
+  const { fd, st } = open(p);
+  try {
+    const buf = Buffer.alloc(CHUNK);
+    let tail = Buffer.alloc(0);
+    for (let n, first = true; (n = fill(fd, buf)) > 0; first = false) {
+      const head = buf.subarray(0, 6).toString('latin1');
+      if (first && /^PK\x03\x04/.test(head)) return st.size > LOOK_INSIDE_MAX ? 'it is packed and too large to look inside' : zipReason(fs.readFileSync(p), 0);
+      if (first && /^(\x1f\x8b|BZh|7z\xbc\xaf|Rar!|\xfd7zXZ|\x28\xb5\x2f\xfd|\x04\x22\x4d\x18)/.test(head)) return 'it is packed, so a key inside would not be seen';
+      const part = Buffer.concat([tail, buf.subarray(0, n)]);
+      if (keyInBytes(part)) return 'its text looks like it holds a key or password';
+      tail = Buffer.from(part.subarray(-8192));
+    }
+    return '';
+  } finally { fs.closeSync(fd); }
 }
-async function locked(fn) {
-  acquireLock();
-  try { return await fn(); } finally { releaseLock(); }
+/** Office files are zips too, so zips are opened in memory and every entry is read. */
+function zipReason(z, depth) {
+  const unseen = 'it is packed in a way that cannot be looked into';
+  try {
+    const end = z.lastIndexOf('PK\x05\x06', undefined, 'latin1');
+    if (end < 0 || depth > 3) return unseen;
+    let at = z.readUInt32LE(end + 16);
+    let total = 0;
+    for (let i = z.readUInt16LE(end + 10); i > 0; i -= 1) {
+      if (z.readUInt32LE(at) !== 0x02014b50) return unseen;
+      const [flags, method, size, nameLen] = [z.readUInt16LE(at + 8), z.readUInt16LE(at + 10), z.readUInt32LE(at + 20), z.readUInt16LE(at + 28)];
+      const name = z.toString('utf8', at + 46, at + 46 + nameLen);
+      const local = z.readUInt32LE(at + 42);
+      const start = local + 30 + z.readUInt16LE(local + 26) + z.readUInt16LE(local + 28);
+      at += 46 + nameLen + z.readUInt16LE(at + 30) + z.readUInt16LE(at + 32);
+      if (name.endsWith('/')) continue;
+      if (name.split('/').some((n) => KEY_NAME.test(n))) return 'it is packed and holds a file named like a key or login';
+      if (flags & 1 || (method !== 0 && method !== 8) || start + size > z.length) return unseen;
+      const raw = z.subarray(start, start + size);
+      const body = method ? zlib.inflateRawSync(raw, { maxOutputLength: LOOK_INSIDE_MAX }) : raw;
+      if ((total += body.length) > LOOK_INSIDE_MAX) return unseen;
+      if (body.toString('latin1', 0, 4) === 'PK\x03\x04') { const r = zipReason(body, depth + 1); if (r) return r; }
+      else if (/^(\x1f\x8b|BZh|7z\xbc\xaf|Rar!|\xfd7z|\x28\xb5\x2f\xfd)/.test(body.toString('latin1', 0, 4))) return unseen;
+      else if (keyInBytes(body)) return 'it is packed and its text looks like it holds a key or password';
+    }
+    return '';
+  } catch { return unseen; }
 }
-function withLock(fn) {
-  acquireLock();
-  try { return fn(); } finally { releaseLock(); }
+
+/* ---------- records ---------- */
+function record(line) {
+  // The newline in front keeps a line cut off by a crash from spoiling this one.
+  const fd = fs.openSync(LEDGER, 'a', 0o600);
+  try { fs.writeSync(fd, '\n' + JSON.stringify({ ...line, at: now() }) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+function load() {
+  const files = new Map();
+  const tasks = new Map();
+  let text = '';
+  try { text = fs.readFileSync(LEDGER, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  let damaged = 0;
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let r;
+    try { r = JSON.parse(line); } catch { damaged += 1; continue; }
+    if (r?.file) files.set(r.file, r);
+    else if (r?.task) tasks.set(r.task, { ...tasks.get(r.task), finished: null, ...r });
+  }
+  return { files, tasks, damaged };
+}
+const hasCopy = (r) => { const st = r && lstat(r.copy); return !!st && st.isFile() && String(st.size) === r.size; };
+const oneDisk = () => fs.statSync(ROOT).dev === fs.statSync(COPIES).dev;
+const deletionOn = () => { try { return fs.readFileSync(SWITCH, 'utf8') === ROOT; } catch { return false; } };
+
+/* ---------- the work folder ---------- */
+/** Whether folder `outer` is `p` or holds it, by identity, so links and mounts do not hide it. */
+function holds(outer, p) {
+  const o = fs.statSync(outer, { bigint: true });
+  for (let d = fs.realpathSync.native(p); ; d = path.dirname(d)) {
+    const st = fs.statSync(d, { bigint: true });
+    if (st.ino === o.ino && st.dev === o.dev) return true;
+    if (d === path.dirname(d)) return false;
+  }
 }
 function prepare() {
-  for (const d of [HOME, path.join(HOME, 'staging'), path.join(HOME, 'methods')]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
-  if (STORAGE === 'folder') fs.mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 });
-  if (STORAGE === 's3' && !fs.existsSync(STORE)) throw new Error('TASK_KEEPER_STORAGE=s3 needs the brain-storage uploader at ' + STORE + '; install the brain-storage skill or use TASK_KEEPER_STORAGE=folder');
-  fs.mkdirSync(ROOT, { recursive: true });
-}
-const deleteEnabled = () => fs.existsSync(path.join(HOME, 'delete-enabled'));
-
-/* ---------------- storage ---------------- */
-function storeRun(args) {
-  const r = spawnSync(process.execPath, [STORE, ...args], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  if (r.error) throw new Error('could not run the brain-storage uploader: ' + r.error.message);
-  return { code: r.status, out: r.stdout || '', err: r.stderr || '' };
-}
-async function upload(localPath, key) {
-  if (STORAGE === 's3') {
-    const r = storeRun(['put', localPath, key]);
-    if (r.code !== 0) throw new Error('upload failed: ' + (r.err.trim().split('\n')[0] || 'exit ' + r.code));
-    return;
+  for (const d of [HOME, METHODS, COPIES, ROOT]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  ROOT = fs.realpathSync.native(ROOT);
+  COPIES = fs.realpathSync.native(COPIES);
+  if (holds(ROOT, HOME) || holds(ROOT, COPIES) || holds(COPIES, ROOT)) {
+    throw new Error('The work folder and the copies must not be inside each other. Work: ' + ROOT + '. Copies: ' + COPIES + '. Records: ' + HOME);
   }
-  const dest = path.join(BACKUP_DIR, key);
-  if (!dest.startsWith(BACKUP_DIR + path.sep)) throw new Error('copy path escapes the backup folder: ' + key);
-  fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-  fs.copyFileSync(localPath, dest);
+  putBack();
 }
-async function download(key, destPath) {
-  if (STORAGE === 's3') {
-    const r = storeRun(['get', key]);
-    if (r.code !== 0) throw new Error('read-back failed: ' + (r.err.trim().split('\n')[0] || 'exit ' + r.code));
-    let saved = null;
-    try { saved = JSON.parse(r.out).path; } catch {}
-    if (!saved || !fs.existsSync(saved)) throw new Error('read-back did not say where the copy went');
-    fs.mkdirSync(path.dirname(destPath), { recursive: true });
-    fs.copyFileSync(saved, destPath);
-    return;
+/** A prune that was killed leaves its file in the MOVING folder. Put it back under its own name. */
+function putBack() {
+  const dir = path.join(ROOT, MOVING);
+  if (!isFolder(dir)) return;
+  const each = (d, rel) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const from = path.join(d, e.name);
+      if (e.isDirectory()) each(from, path.join(rel, e.name));
+      else if (!moveTo(from, path.join(ROOT, rel, e.name))) console.log('An interrupted prune left this file, and its old name is taken: ' + from);
+    }
+  };
+  for (const id of fs.readdirSync(dir)) {
+    try { each(path.join(dir, id), ''); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   }
-  const from = path.join(BACKUP_DIR, key);
-  if (!from.startsWith(BACKUP_DIR + path.sep)) throw new Error('copy path escapes the backup folder: ' + key);
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  fs.copyFileSync(from, destPath);
+  dropEmptyFolders(dir);
 }
-
-/* ---------------- the work folder ---------------- */
-function statOf(rel) {
-  try { return fs.lstatSync(path.join(ROOT, rel)); } catch { return null; }
+const taskFolders = () => fs.readdirSync(ROOT).filter((n) => taskName(n) && isFolder(path.join(ROOT, n))).sort();
+function folderOf(name) {
+  if (!taskName(name)) throw new Error('Not a task name: ' + JSON.stringify(name ?? ''));
+  const dir = path.join(ROOT, name);
+  if (!isFolder(dir)) throw new Error('No work folder ' + dir);
+  return dir;
 }
+/** Every file of a task as { rel }, or { rel, why } when it is left out. */
 function* walk(rel) {
   let list;
-  try { list = fs.readdirSync(path.join(ROOT, rel), { withFileTypes: true }); } catch { return; }
+  try { list = fs.readdirSync(path.join(ROOT, rel), { withFileTypes: true }); } catch (e) { yield { rel, why: e.message, failed: true }; return; }
   for (const e of list) {
-    const r = rel ? rel + '/' + e.name : e.name;
-    if (RECREATABLE.test(r) || IGNORE.test(e.name)) continue;
-    if (e.isSymbolicLink()) continue; // a link can point anywhere; it is never copied and never deleted
-    if (e.isDirectory()) yield* walk(r);
-    else if (e.isFile()) yield r;
+    const r = rel + '/' + e.name;
+    if (e.name.includes('\ufffd')) yield { rel: r, why: 'its name cannot be read', failed: true };
+    else if (e.isSymbolicLink()) yield { rel: r, why: 'it is a link' };
+    else if (e.isDirectory() && REBUILT.test(e.name)) yield { rel: r, why: 'packages, caches and Git folders are left out' };
+    else if (KEY_NAME.test(e.name)) yield { rel: r, why: 'its name looks like a key or login' };
+    else if (e.isDirectory()) yield* walk(r);
+    else if (e.isFile()) yield { rel: r };
+    else yield { rel: r, why: 'it is not a regular file' };
   }
 }
-function looksSecret(rel, size) {
-  if (SECRET_NAME.test(rel)) return true;
-  if (size > 5e6 || size < 20) return false;
-  try { return SECRET_TEXT.test(fs.readFileSync(path.join(ROOT, rel), 'latin1')); } catch { return true; }
-}
-const covered = (ledger, rel, st) => {
-  const r = ledger.files[rel];
-  return !!r && r.size === st.size && r.mtimeMs === String(st.mtimeMs);
-};
-function uncovered(ledger, name) {
-  const out = [];
-  for (const rel of walk(name)) {
-    const st = statOf(rel);
-    if (!st || !st.isFile()) continue;
-    if (covered(ledger, rel, st)) continue;
-    out.push({ rel, st });
+
+/* ---------- copying ---------- */
+function copyOne(rel, old, everyByte) {
+  const abs = path.join(ROOT, rel);
+  const before = lstat(abs);
+  if (!before) return null;
+  const unchanged = hasCopy(old) && old.stamp === stamp(before);
+  if (unchanged && !everyByte) return null;
+  if (hasCopy(old) && same(abs, old.copy)) {
+    if (!unchanged) record({ file: rel, copy: old.copy, sha256: old.sha256, size: old.size, stamp: stamp(before) });
+    return null;
   }
-  return out;
+  const why = keyReason(abs, path.basename(rel));
+  if (why) return { why };
+  const to = path.join(COPIES, rel.split('/')[0], RUN, ...rel.split('/').slice(1));
+  const sha256 = copy(abs, to);
+  try {
+    // The copy is what gets kept, so it is the copy that is read again, for its bytes and for keys.
+    const late = keyReason(to, path.basename(rel));
+    if (late) { fs.rmSync(to); return { why: late }; }
+    const after = lstat(abs);
+    if (!same(abs, to) || !after || stamp(after) !== stamp(before)) throw new Error('it changed while it was being copied; run this again');
+  } catch (e) { fs.rmSync(to, { force: true }); throw e; }
+  record({ file: rel, copy: to, sha256, size: String(before.size), stamp: stamp(before) });
+  return { copied: true };
 }
+const RUN = now().replace(/[-:]/g, '').slice(0, 15) + '-' + rand();
 
-/* ---------------- METHOD.md ---------------- */
-const template = (name, asked) => [
-  '# ' + name, '',
-  '**Asked:** ' + asked,
-  '**Started:** ' + now(), '',
-  '## What came out', TODO + ': the finished files and where they were delivered.', '',
-  '## Why we did it this way', TODO + ': the choices that mattered, what was rejected and why.', '',
-  '## Where everything came from', TODO + ': inputs, links, accounts and versions. Never keys or passwords.', '',
-  '## How to do it again', TODO + ': exact commands and steps, in order, that rebuild the result from this folder.', '',
-  '## How it was checked', TODO + ': what was tested and what the result was.', '',
-  '## What did not work, and what is still open', TODO + ': dead ends and loose ends.', ''].join('\n');
-
-/** Keep a copy of a task's METHOD.md beside the ledger, so find still works after the work folder is gone. */
-function keepMethod(name) {
-  const own = path.join(ROOT, name, 'METHOD.md');
-  if (!fs.existsSync(own)) return;
-  fs.writeFileSync(path.join(HOME, 'methods', name + '.md'), fs.readFileSync(own), { mode: 0o600 });
+function saveMethod(name) {
+  const p = path.join(ROOT, name, 'METHOD.md');
+  if (!lstat(p)?.isFile()) return;
+  const text = fs.readFileSync(p);
+  if (keyInBytes(text)) return;
+  const tmp = path.join(METHODS, '.' + rand());
+  fs.writeFileSync(tmp, text, { mode: 0o600 });
+  fs.renameSync(tmp, path.join(METHODS, name + '.md'));
 }
-
-/* ---------------- copying ---------------- */
-async function copyFiles(ledger, name, files) {
-  const total = { files: 0, bytes: 0, errors: [] };
-  let kept = 0;
-  const stamp = now().replace(/[-:.]/g, '').replace('Z', '') + '-' + crypto.randomBytes(2).toString('hex');
-  for (const f of files) {
-    if (looksSecret(f.rel, f.st.size)) { kept++; continue; }
-    const abs = path.join(ROOT, f.rel);
-    const key = [PREFIX, name, stamp, f.rel].join('/');
-    try {
-      const want = sha256File(abs);
-      await upload(abs, key);
-      const back = path.join(HOME, 'staging', 'check-' + crypto.randomBytes(4).toString('hex'));
-      try {
-        await download(key, back);
-        if (sha256File(back) !== want) throw new Error('the copy does not match the file on disk');
-      } finally { fs.rmSync(back, { force: true }); }
-      const after = statOf(f.rel);
-      if (!after || after.size !== f.st.size || after.mtimeMs !== f.st.mtimeMs) {
-        throw new Error('the file changed while it was being copied; the next run will pick it up');
-      }
-      ledger.files[f.rel] = { task: name, size: f.st.size, mtimeMs: String(f.st.mtimeMs), sha256: want, key, verified: now() };
-      total.files += 1;
-      total.bytes += f.st.size;
-      console.log(now(), name, f.rel, f.st.size + ' bytes', 'checked');
-    } catch (e) {
-      total.errors.push(name + ' ' + f.rel + ': ' + e.message);
-      console.log(now(), 'FAILED', name, f.rel, e.message);
+function backup(names, everyByte = false) {
+  const { files } = load();
+  const mark = path.join(COPIES, '.task-keeper-copies');
+  if (!lstat(mark)) {
+    if ([...files.values()].some((r) => r.copy.startsWith(COPIES + path.sep))) {
+      throw new Error('Earlier copies are missing from ' + COPIES + '. Is its disk connected? Nothing was copied. To start again without them, create the empty file ' + mark);
+    }
+    fs.writeFileSync(mark, '');
+  }
+  let copied = 0;
+  let problems = 0;
+  let left = 0;
+  for (const name of names.length ? names : taskFolders()) {
+    folderOf(name);
+    saveMethod(name);
+    for (const f of walk(name)) {
+      let r = f.why ? f : null;
+      if (!r) { try { r = copyOne(f.rel, files.get(f.rel), everyByte); } catch (e) { r = { why: e.message, failed: true }; } }
+      if (r?.copied) copied += 1;
+      if (!r?.why) continue;
+      if (r.failed) problems += 1; else left += 1;
+      console.log((r.failed ? 'PROBLEM, no copy: ' : 'Left out, no copy: ') + JSON.stringify(f.rel) + ': ' + r.why);
     }
   }
-  if (kept) console.log(now(), name, kept + ' file(s) left out because they look like keys or logins');
-  return total;
+  console.log('Copied and checked ' + copied + ' new file(s) to ' + COPIES + '. Left out: ' + left + '. Problems: ' + problems + '.');
+  return problems;
 }
 
-/* ---------------- commands ---------------- */
+/* ---------- commands ---------- */
 function start(name, asked) {
-  if (!slugOk(name) || !asked) throw new Error('Use: start <name> "<what was asked>" (letters, digits, dot, dash)');
-  prepare();
+  if (!taskName(name) || !asked) throw new Error('Use: start <name> "<what was asked>"');
+  if (keyInText(asked)) throw new Error('That request looks like it holds a key or password. Say it without.');
   const dir = path.join(ROOT, name);
+  const old = load().tasks.get(name);
+  if (old?.finished || (lstat(path.join(METHODS, name + '.md')) && !lstat(dir))) {
+    throw new Error('There is already a task ' + name + '. Read ' + path.join(METHODS, name + '.md') + ', then choose another name.');
+  }
   fs.mkdirSync(dir, { recursive: true });
-  withLock(() => {
-    const ledger = load();
-    ledger.tasks[name] ??= { asked, created: now() };
-    ledger.tasks[name].asked = asked;
-    save(ledger);
-  });
-  const m = path.join(dir, 'METHOD.md');
-  if (!fs.existsSync(m)) fs.writeFileSync(m, template(name, asked));
+  folderOf(name);
+  const text = ['# ' + name, '', 'Asked: ' + asked, 'Started: ' + now(), '', ...Object.entries(HEADINGS).flatMap(([h, hint]) => ['## ' + h, TODO + ': ' + hint, ''])].join('\n');
+  try { fs.writeFileSync(path.join(dir, 'METHOD.md'), text, { flag: 'wx' }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  if (!old) record({ task: name, asked, started: now() });
   console.log(dir);
 }
 
-async function run(names) {
-  return locked(() => runLocked(names));
-}
-
-async function runLocked(names) {
-  const ledger = load();
-  const idle = Date.now() - IDLE_DAYS * 864e5;
-  const quiet = Date.now() - QUIET_MINUTES * 6e4;
-  const total = { files: 0, bytes: 0, errors: [] };
-  const tasks = names.length ? names : fs.readdirSync(ROOT).filter((n) => { try { return fs.statSync(path.join(ROOT, n)).isDirectory(); } catch { return false; } }).sort();
-  for (const name of tasks) {
-    if (!slugOk(name)) { total.errors.push(name + ': not a task name'); continue; }
-    let files = uncovered(ledger, name);
-    const changed = (f) => Math.max(Number(f.st.mtimeMs), Number(f.st.ctimeMs));
-    if (files.some((f) => changed(f) > quiet)) files = files.filter((f) => changed(f) < idle);
-    if (!files.length) continue;
-    keepMethod(name);
-    const r = await copyFiles(ledger, name, files);
-    total.files += r.files;
-    total.bytes += r.bytes;
-    total.errors.push(...r.errors);
-    save(ledger);
-  }
-  ledger.runs.push({ started: now(), ended: now(), files: total.files, bytes: total.bytes, errors: total.errors });
-  ledger.runs = ledger.runs.slice(-50);
-  save(ledger);
-  console.log(now(), 'done:', total.files, 'files,', total.bytes, 'bytes,', total.errors.length, 'problems');
-  return total.errors.length ? 1 : 0;
-}
-
-async function finish(name) {
-  if (!slugOk(name)) throw new Error('Use: finish <name>');
-  prepare();
-  const m = path.join(ROOT, name, 'METHOD.md');
-  if (!fs.existsSync(m)) throw new Error('No METHOD.md in ' + path.join(ROOT, name));
-  if (fs.readFileSync(m, 'utf8').includes(TODO)) throw new Error('METHOD.md still says "' + TODO + '". Fill it in: ' + m);
-  await locked(async () => {
-    const code = await runLocked([name]);
-    if (code) throw new Error('the copy did not finish cleanly; nothing was marked done. Run backup again. See the lines above.');
-    keepMethod(name);
-    const ledger = load();
-    ledger.tasks[name] ??= { asked: '', created: now() };
-    ledger.tasks[name].finished = now();
-    save(ledger);
-  });
-  console.log('Copied and checked: ' + name);
-}
-
-async function prune() {
-  const bufs = [];
-  for await (const b of process.stdin) bufs.push(b);
-  if (!deleteEnabled()) {
-    console.error('task-keeper: deletion is off. Nothing was deleted. Turn it on with: allow-delete on');
-    console.log(0);
-    return;
-  }
-  const paths = Buffer.concat(bufs).toString('utf8').split('\0');
-  let n = 0;
-  let kept = 0;
-  await locked(async () => {
-    // Read the ledger only after the lock is held, so a copy recorded a moment ago counts.
-    const ledger = load();
-    for (const raw of paths) {
-      const abs = path.resolve(raw);
-      if (!abs.startsWith(ROOT + path.sep)) { if (raw.trim()) kept += 1; continue; }
-      const rel = abs.slice(ROOT.length + 1).split(path.sep).join('/');
-      const st = statOf(rel);
-      if (!st || !st.isFile()) { kept += 1; continue; }
-      if (!RECREATABLE.test(rel) && !covered(ledger, rel, st)) { kept += 1; continue; }
-      try {
-        fs.unlinkSync(abs);
-        ledger.files[rel].deleted = now(); // the record of the copy stays, so it can be restored
-        n += 1;
-      } catch { kept += 1; }
-    }
-    save(ledger);
-  });
-  console.error('task-keeper: deleted ' + n + ', kept ' + kept + ' without a checked copy');
-  console.log(n);
-}
-
-async function restore(name, to) {
-  if (!slugOk(name)) throw new Error('Use: restore <name> [--to <dir>]');
-  const ledger = load();
-  const rows = Object.entries(ledger.files).filter(([, r]) => r.task === name);
-  if (!rows.length) throw new Error('No checked copy of ' + name + ' is recorded');
-  const dest = path.resolve(to || path.join(ROOT, 'restored-' + name));
-  for (const [rel, r] of rows) {
-    const out = path.join(dest, rel);
-    if (!out.startsWith(dest + path.sep)) throw new Error('copy path escapes the restore folder: ' + rel);
-    await download(r.key, out);
-    if (sha256File(out) !== r.sha256) throw new Error('the stored copy of ' + rel + ' is damaged');
-  }
-  console.log('Restored ' + rows.length + ' files to ' + dest);
-}
-
-function status(check) {
-  const ledger = load();
-  const last = ledger.runs.at(-1) ?? null;
-  const s = {
-    storage: STORAGE === 'folder'
-      ? { where: BACKUP_DIR, warning: 'A folder on the same disk does not survive losing that disk. Set TASK_KEEPER_STORAGE=s3 to copy somewhere else.' }
-      : { where: 'the bucket the brain-storage settings point at', warning: null },
-    deletion: deleteEnabled() ? 'on, only for files with a checked copy' : 'off',
-    root: ROOT,
-    lastRun: last ? { ended: last.ended, files: last.files, bytes: last.bytes, errors: last.errors } : null,
-    tasks: Object.keys(ledger.tasks).length,
-    copies: { files: Object.keys(ledger.files).length, bytes: Object.values(ledger.files).reduce((a, r) => a + (r.size || 0), 0) },
-    looksLikeKeys: fs.existsSync(ROOT) ? fs.readdirSync(ROOT).flatMap((d) => {
-      const out = [];
-      for (const rel of walk(d)) { const st = statOf(rel); if (st && st.isFile() && looksSecret(rel, st.size)) out.push(rel); }
-      return out;
-    }) : [],
-    methodNotWritten: Object.keys(ledger.tasks).filter((n) => {
-      try { return fs.readFileSync(path.join(ROOT, n, 'METHOD.md'), 'utf8').includes(TODO); } catch { return false; }
-    }),
-  };
-  if (check) {
-    const recent = ledger.runs.slice(-3);
-    const bad = !last ? 'no copy run recorded yet'
-      : recent.length === 3 && recent.every((r) => r.errors.length > 0) ? 'the last three copy runs all had problems: ' + last.errors.slice(0, 3).join('; ')
-        : '';
-    console.log(bad || 'ok');
-    return bad ? 1 : 0;
-  }
-  console.log(JSON.stringify(s, null, 1));
-  return 0;
+function finish(name) {
+  const p = path.join(folderOf(name), 'METHOD.md');
+  if (!lstat(p)?.isFile()) throw new Error('No METHOD.md in ' + path.dirname(p));
+  const bytes = fs.readFileSync(p);
+  const text = bytes.toString('utf8');
+  if (keyInBytes(bytes)) throw new Error('METHOD.md looks like it holds a key or password. Take it out: ' + p);
+  const parts = new Map(text.split(/^## /m).slice(1).map((s) => [s.split('\n')[0].trim(), s.split('\n').slice(1).join('\n').trim()]));
+  const open = Object.keys(HEADINGS).filter((h) => !parts.get(h) || parts.get(h).includes(TODO));
+  if (open.length) throw new Error('METHOD.md is not finished. Still to write: ' + open.join('; ') + '. ' + p);
+  if (backup([name], true)) throw new Error('Not finished: some files have no copy, see above.');
+  record({ task: name, finished: now() });
+  console.log('Finished: ' + name + '. Its method is kept in ' + path.join(METHODS, name + '.md'));
 }
 
 function find(words) {
-  const ledger = load();
-  const w = words.map((x) => x.toLowerCase());
-  for (const [name, t] of Object.entries(ledger.tasks)) {
-    let m = '';
-    try { m = fs.readFileSync(path.join(HOME, 'methods', name + '.md'), 'utf8'); }
-    catch { try { m = fs.readFileSync(path.join(ROOT, name, 'METHOD.md'), 'utf8'); } catch {} }
-    const hay = (name + ' ' + (t.asked || '') + ' ' + m).toLowerCase();
-    if (w.every((x) => hay.includes(x))) console.log((t.created || '').slice(0, 10), name, '|', t.asked || 'no request recorded', '|', path.join(HOME, 'methods', name + '.md'));
+  const { tasks } = load();
+  const names = new Set([...tasks.keys(), ...fs.readdirSync(METHODS).filter((f) => f.endsWith('.md') && !f.startsWith('.')).map((f) => f.slice(0, -3))]);
+  const want = words.flatMap((w) => w.toLowerCase().split(/\s+/)).filter(Boolean);
+  const found = [];
+  for (const name of names) {
+    const file = [path.join(METHODS, name + '.md'), path.join(ROOT, name, 'METHOD.md')].find((p) => lstat(p)?.isFile());
+    const text = (name + ' ' + (tasks.get(name)?.asked || '') + ' ' + (file ? fs.readFileSync(file, 'utf8') : '')).toLowerCase();
+    const hits = want.filter((w) => text.includes(w)).length;
+    if (hits * 2 >= want.length) found.push({ hits, line: [name, tasks.get(name)?.asked || '', file || 'no method written'].join(' | ') });
   }
+  found.sort((a, b) => b.hits - a.hits);
+  console.log(found.length ? found.slice(0, 20).map((f) => f.line).join('\n') : 'No earlier task found.');
 }
 
-function allowDelete(on) {
-  const f = path.join(HOME, 'delete-enabled');
-  fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
-  if (on === 'on') { fs.writeFileSync(f, now() + '\n', { mode: 0o600 }); console.log('Deletion is on: prune will delete files that have a checked copy.'); return; }
-  if (on === 'off') { fs.rmSync(f, { force: true }); console.log('Deletion is off.'); return; }
-  throw new Error('Use: allow-delete on|off');
+function status() {
+  const { files, tasks, damaged } = load();
+  const out = {
+    work: ROOT,
+    copies: COPIES,
+    copies_on_same_disk: oneDisk(),
+    deletion: deletionOn() ? 'on' : 'off',
+    ...(damaged && { damaged_records: damaged }),
+    tasks: taskFolders().map((name) => {
+      const t = { name, finished: tasks.get(name)?.finished || null, files_with_copy: 0, bytes: 0, last_change: '', no_copy: [] };
+      let last = 0n;
+      for (const f of walk(name)) {
+        const st = f.why ? null : lstat(path.join(ROOT, f.rel));
+        const r = files.get(f.rel);
+        if (st) { t.bytes += Number(st.size); if (st.mtimeMs > last) last = st.mtimeMs; }
+        if (st && hasCopy(r) && r.stamp === stamp(st)) { t.files_with_copy += 1; continue; }
+        let why = f.why;
+        try { why ||= keyReason(path.join(ROOT, f.rel), path.basename(f.rel)) || 'not copied yet, or changed since'; } catch (e) { why = e.message; }
+        t.no_copy.push(f.rel + ': ' + why);
+      }
+      t.last_change = last ? new Date(Number(last)).toISOString() : null;
+      return t;
+    }),
+    outside_a_task: fs.readdirSync(ROOT).filter((n) => !(taskName(n) && isFolder(path.join(ROOT, n)))),
+  };
+  console.log(JSON.stringify(out, null, 1));
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [cmd, ...a] = process.argv.slice(2);
+function restore(name, flag, to) {
+  if (!taskName(name) || (flag !== undefined && (flag !== '--to' || !to))) throw new Error('Use: restore <name> [--to <folder>]');
+  const rows = [...load().files.values()].filter((r) => r.file.startsWith(name + '/'));
+  if (!rows.length) throw new Error('No copy of ' + name + ' is recorded. Look in ' + path.join(COPIES, name));
+  const base = to ? path.resolve(to) : ROOT;
+  let done = 0;
+  let problems = 0;
+  for (const r of rows) {
+    const out = path.join(base, r.file);
+    const tmp = path.join(path.dirname(out), '.task-keeper-' + rand());
+    try {
+      if (path.normalize(r.file) !== r.file.split('/').join(path.sep)) throw new Error('its recorded name is not safe');
+      const there = lstat(out);
+      if (there?.isFile() && same(out, r.copy)) { done += 1; continue; }
+      if (there) throw new Error('a different file is already there and was left alone; the copy is ' + r.copy);
+      if (copy(r.copy, tmp) !== r.sha256) throw new Error('its copy is damaged: ' + r.copy);
+      if (!moveTo(tmp, out)) throw new Error('a file appeared there and was left alone; the copy is ' + r.copy);
+      done += 1;
+    } catch (e) {
+      problems += 1;
+      console.log('NOT restored: ' + JSON.stringify(r.file) + ': ' + e.message);
+    } finally { fs.rmSync(tmp, { force: true }); }
+  }
+  console.log('Restored ' + done + ' of ' + rows.length + ' file(s) to ' + path.join(base, name));
+  return problems;
+}
+
+function allowDelete(word) {
+  if (word === 'on') {
+    fs.writeFileSync(SWITCH, ROOT, { mode: 0o600 });
+    console.log('Deletion is on for ' + ROOT + '. prune deletes files of finished tasks that have a checked copy in ' + COPIES + '.'
+      + (oneDisk() ? ' Both are on one disk: that helps against a wrong delete, not against losing the disk.' : ''));
+  } else if (word === 'off') {
+    fs.rmSync(SWITCH, { force: true });
+    console.log('Deletion is off.');
+  } else throw new Error('Use: allow-delete on|off');
+}
+
+/** Delete one file, or return why it stays. */
+function remove(rel, r) {
+  if (!hasCopy(r)) return 'no copy';
+  if (holds(ROOT, r.copy)) return 'its copy is inside the work folder';
+  const abs = path.join(ROOT, rel);
+  // Out of the way first: whatever another program saves under this name from now on is a different file.
+  const moved = path.join(ROOT, MOVING, rand(), rel);
+  fs.mkdirSync(path.dirname(moved), { recursive: true, mode: 0o700 });
+  fs.renameSync(abs, moved);
+  let why;
   try {
-    if (cmd === 'start') start(a[0], a.slice(1).join(' '));
-    else if (cmd === 'finish') await finish(a[0]);
-    else if (cmd === 'backup') { prepare(); process.exitCode = await run(a.filter((x) => !x.startsWith('--'))); }
-    else if (cmd === 'prune') await prune();
-    else if (cmd === 'restore') await restore(a[0], a[1] === '--to' ? a[2] : null);
-    else if (cmd === 'status') process.exitCode = status(a.includes('--check'));
-    else if (cmd === 'find' && a.length) find(a);
-    else if (cmd === 'allow-delete') allowDelete(a[0]);
-    else { console.error('start | finish | backup | prune | restore | status | find | allow-delete'); process.exitCode = 2; }
-  } catch (e) { console.error(String(e.message || e)); process.exitCode = 1; }
+    const before = lstat(moved);
+    if (!before?.isFile()) why = 'it is not a regular file';
+    else if (inUse(moved)) why = 'a program still has it open';
+    else if (!same(moved, r.copy)) why = 'it is not the same as its copy; run finish again';
+    else if (stamp(lstat(moved)) !== stamp(before)) why = 'it changed just now';
+    else if (!deletionOn()) why = 'deletion was switched off';
+    else { fs.unlinkSync(moved); return ''; }
+  } catch (e) { why = e.message; }
+  if (lstat(moved) && !moveTo(moved, abs)) why += '; a new file took its name, so it is now ' + moved;
+  return why;
+}
+function prune(names) {
+  if (!names.length) throw new Error('Use: prune <name> ...');
+  if (!deletionOn()) throw new Error('Deletion is off for ' + ROOT + '. Nothing was deleted. Only the person decides to turn it on: allow-delete on');
+  const { files, tasks } = load();
+  for (const name of names) {
+    const dir = folderOf(name);
+    if (!tasks.get(name)?.finished) { console.log('Kept ' + name + ': the task is not finished.'); continue; }
+    let gone = 0;
+    let kept = 0;
+    const list = [...walk(name)];
+    const method = list.findIndex((f) => f.rel === name + '/METHOD.md');
+    if (method >= 0) list.push(...list.splice(method, 1));
+    for (const f of list) {
+      let why = f.why;
+      if (kept && f.rel === name + '/METHOD.md') why = 'it goes last, with the rest';
+      if (!why) { try { why = remove(f.rel, files.get(f.rel)); } catch (e) { why = e.message; } }
+      if (!why) { gone += 1; continue; }
+      kept += 1;
+      console.log('Kept ' + JSON.stringify(f.rel) + ': ' + why);
+    }
+    dropEmptyFolders(dir);
+    console.log(name + ': deleted ' + gone + ', kept ' + kept + '. Copies are in ' + path.join(COPIES, name));
+  }
+  dropEmptyFolders(path.join(ROOT, MOVING));
+}
+
+const [cmd, ...a] = process.argv.slice(2);
+const commands = {
+  start: () => start(a[0], a.slice(1).join(' ')),
+  finish: () => finish(a[0]),
+  backup: () => backup(a),
+  find: () => find(a),
+  status,
+  restore: () => restore(...a),
+  'allow-delete': () => allowDelete(a[0]),
+  prune: () => prune(a),
+};
+try {
+  if (!Object.hasOwn(commands, cmd ?? '')) throw new Error('Use: ' + Object.keys(commands).join(' | '));
+  prepare();
+  if (commands[cmd]()) process.exitCode = 1;
+} catch (e) {
+  console.error(String(e.message || e));
+  process.exitCode = 1;
 }

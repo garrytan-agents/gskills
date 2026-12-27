@@ -162,11 +162,11 @@
       "needs": "restic, Node.js 20.11+, Git, and Python 3 (stdlib) for the offline synthetic cold-restore drill, plus your own RESTIC_REPOSITORY and RESTIC_PASSWORD_FILE for live backups. Works standalone with zero GBrain required."
     },
     {
-      "title": "Keep a written method and a checked copy of every task",
+      "title": "Keep how a task was done, and a checked copy of its files",
       "mode": "standalone",
-      "say": "Start this job in a tracked folder with a METHOD.md, and do not clean up the work folder until the copy has been checked.",
+      "say": "Keep a written method for this task so I can do it again later.",
       "skill": "task-keeper",
-      "needs": "Node.js 20.11+, a work folder for tasks (TASK_KEEPER_ROOT), and a folder to copy into (TASK_KEEPER_BACKUP_DIR) or GSKILLS_STORAGE_* settings for a bucket. Deletion stays off until you pass allow-delete on."
+      "needs": "Node.js 20.11+. Copies stay on this computer unless TASK_KEEPER_COPIES names a folder on another disk. Deletion is off until you turn it on."
     },
     {
       "title": "Bring an agent back after losing its machine",
@@ -174,6 +174,13 @@
       "say": "Restore my agent",
       "skill": "brain-restore",
       "needs": "Your off-host recovery kit (the RESTIC_REPOSITORY locator and manifest.jsonl), the restic password from your vault, and restic, Node.js 20.11+, Git, and Python 3 on the new machine. No files from the lost machine are needed. It checks the recovered copy and stops before anything goes live."
+    },
+    {
+      "title": "See what your agents' scheduled jobs cost",
+      "mode": "standalone",
+      "say": "What do my scheduled jobs cost, and which runs did nothing?",
+      "skill": "cost-audit",
+      "needs": "Node.js 22.15+ and the logs OpenClaw or Claude Code already keep on the machine that runs the jobs. No account, no key, nothing is sent anywhere."
     }
   ]
 }
