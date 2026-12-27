@@ -4,6 +4,10 @@
 
 - Skills copied from GBrain now have the text of GBrain 0.60.890.0. `conversation-archive` says exactly what is replaced before a chat is saved, and that names, phone numbers and street addresses are saved as written unless you ask otherwise. `voice-note-ingest` is described by what you'd say: you recorded yourself talking something through and want your exact words kept.
 
+- gskills now prints commands you can paste. With a second install for OpenClaw, the `updates` commands are short, with the path of that install's own `gskills`, and `gskills mine status` names that one too. `gskills updates` now suggests a `gskills sync` command; it used to name `install.mjs` without its folder.
+
+- When you switched updates off with `GSKILLS_AUTO_UPDATE=off`, `GSKILLS_UPDATE_CHECK=off` or the `sync/disabled` file, gskills now says updates are off and what turns them on. It used to say they were paused.
+
 ## 1.3.0 (2026-12-27)
 
 - New `task-keeper` skill, on by default and suggested when a request fits it. A task that makes files leaves a written method behind: what came out, why, where everything came from and how to do it again. Its files are copied and every copy is read back. Old task files can be cleaned up once you turn deletion on, and each one is compared with its copy again right before it goes. A familiar job is found by its method instead of worked out again. Keys and logins are never copied. Copies stay on the same computer unless you choose a folder on another disk.
