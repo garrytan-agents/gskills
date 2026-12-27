@@ -95,7 +95,7 @@ function parseLastJson(stdout) {
 }
 
 describe('Codex install/upgrade symlink migration and setup status', () => {
-  test('1. exact 60 + 54 fixture: reproduces skips, previews accurately, adopts 54 cleanly, doctor verifies 115 managed & 0 skips, targets untouched', () => {
+  test('1. exact 61 + 54 fixture: reproduces skips, previews accurately, adopts 54 cleanly, doctor verifies 115 managed & 0 skips, targets untouched', () => {
     const { root, env, paths } = makeCodexMachine('mig-60-54');
     const allStandalone = standaloneSkillNames();
     expect(allStandalone).toHaveLength(115);
@@ -103,11 +103,11 @@ describe('Codex install/upgrade symlink migration and setup status', () => {
     const codexSkills = path.join(paths.codex, 'skills');
     const { records } = seedLegacyPackSymlinks(root, codexSkills, seeded54, { variant: 'different' });
 
-    // Before migration: normal installer installs 60 and skips 54 by name.
+    // Before migration: normal installer installs 61 and skips 54 by name.
     const before = install(REPO, ['--yes', '--harness', 'codex', '--standalone'], env);
     expect(before.status, before.out).toBe(0);
     const stBefore = readJson(paths.state);
-    expect(Object.keys(stBefore.skills)).toHaveLength(60);
+    expect(Object.keys(stBefore.skills)).toHaveLength(61);
     expect(stBefore.skipped).toHaveLength(54);
 
     // Preview mode: read-only, exact counts, never guesses locally_modified without known base.
@@ -116,7 +116,7 @@ describe('Codex install/upgrade symlink migration and setup status', () => {
     const preview = parseLastJson(previewRes.stdout).codex_migration;
     expect(preview.counts).toMatchObject({
       total: 115,
-      already_managed: 60,
+      already_managed: 61,
       new: 0,
       identical: 0,
       different: 54,

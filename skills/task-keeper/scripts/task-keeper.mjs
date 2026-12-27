@@ -49,11 +49,11 @@ const HEADINGS = {
 const REBUILT = /^(node_modules|__pycache__|\.?venv|\.(pytest|ruff|mypy)_cache|\.turbo|\.npm|\.pnpm-store|\.cache|\.git|\.hg|\.svn)$/;
 const KEY_NAME = new RegExp('^(' + [
   String.raw`\.env(?!\.(example|sample|template)$)(\..*)?`, String.raw`.+\.env`, String.raw`.*env\.sh`,
-  String.raw`\.(ssh|aws|azure|gnupg|kube|docker|gcloud|netrc|pgpass|npmrc|pypirc|git-credentials|htpasswd|boto|s3cfg|my\.cnf)`, '_netrc', 'kubeconfig',
+  String.raw`\.(ssh|aws|azure|gnupg|kube|docker|gcloud|netrc|pgpass|npmrc|pypirc|git-credentials|htpasswd|boto|s3cfg|my\.cnf)`, '_netrc', String.raw`\.envrc`, '.*kubeconfig.*', String.raw`logins\.json`, String.raw`key[34]\.db`,
   String.raw`id_(rsa|dsa|ecdsa|ed25519)[^.]*`, String.raw`wallet\.dat`, 'login data.*',
-  String.raw`.*\.(pem|p12|pfx|p8|key|ppk|jks|keystore|kdbx?|ovpn|gpg|pgp|age|keychain(-db)?)`,
+  String.raw`.*\.(pem|der|p12|pkcs12|pfx|p8|pkcs8|key|ppk|jks|keystore|kdbx?|ovpn|gpg|pgp|age|keychain(-db)?)`,
   String.raw`(.*[._ -])?(credentials?|secrets?|passwords?|passwd|api[._ -]?keys?|service[._ -]?account)([._ -].*)?`,
-  String.raw`(tokens?|cookies?|auth)(\.(json|txt|csv|ya?ml|toml|ini|sqlite|db))?`,
+  String.raw`(.*[._ -])?(tokens?|cookies?|auth)([._ -][^.]*)?(\.(json|txt|csv|ya?ml|toml|ini|sqlite|db)(-\w+)?)?`,
 ].join('|') + ')$', 'i');
 const KEY_TEXT = new RegExp([
   '-----BEGIN [A-Z ]*PRIVATE KEY', 'PuTTY-User-Key-File', 'AGE-SECRET-KEY-1',
@@ -62,22 +62,38 @@ const KEY_TEXT = new RegExp([
   'xox[a-z]-[A-Za-z0-9-]{10}', 'xapp-[A-Za-z0-9-]{20}', 'hooks\\.slack\\.com/services/\\w', 'AIza[0-9A-Za-z_-]{35}', 'ya29\\.[A-Za-z0-9_-]{20}',
   'npm_[A-Za-z0-9]{36}', 'hf_[A-Za-z0-9]{30}', 'tskey-[a-z]+-[A-Za-z0-9-]{10}', String.raw`SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16}`,
   String.raw`eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.`, String.raw`\b\d{8,10}:[A-Za-z0-9_-]{35}\b`,
-  String.raw`[a-z]:\/\/(?:(?![\/:@"'])[!-~]){0,80}:(?:(?![\/@"'])[!-~]){3,200}@`, String.raw`[Bb]earer [A-Za-z0-9._~+\/-]{20}`,
+  String.raw`[a-z]:\/\/(?:(?![\/:@"'])[!-~]){0,80}:(?:(?![\/@"'])[!-~]){3,200}@`, String.raw`\b[Bb][Ee][Aa][Rr][Ee][Rr] [A-Za-z0-9._~+\/-]{20}`,
+  String.raw`[Aa]uthorization\\?["']?\s*[:=]\s*\\?["']?(?:[Bb]asic|BASIC|[Tt]oken) [!-~]{8}`, String.raw`\s(?:-u|--user)[ =]["']?[\w.@-]{1,60}:(?!\d+\b)(?!\$)[!-~]{4}`,
+  'client-key-data', 'LS0tLS1CRUdJTi',
 ].join('|'));
-const KEY_VALUE = /(pass(?:word|wd|phrase|code)?|pwd|secret|token|(?:api|access|auth|account|private|encryption|signing|license)[_ -]?key|credential)s?["'`]?(?:\s*[:=]>?\s*|\s+is\s+|\s+)["'`]?((?:(?!["'`<>{}()[\],;])[!-~]){6,200})(?![\w.]*\()/gi;
-const NOT_A_VALUE = /^(process|os|env|self|this|config|string|required|optional|undefined|boolean|number|false|return|\$|%|\*+$|\.+$|x+$)/i;
+// A table with a column for passwords or keys.
+const KEY_COLUMN = /(?:^(?:[^\n,;\t]{0,80}[,;\t]){0,40}|\|[ \t]+)["']?(?:user[_ -]?|login[_ -]?)?(?:password|passwd|passphrase|pwd|secret|(?:api|access|secret|private)[_ -]?(?:key|token|secret))["']?(?:[,;\t]|[ \t]+\||\r?$)/im;
+const KEY_WORD = String.raw`pass(?:word|wd|phrase|code)?(?![a-z])|password|pwd|secret(?!ar)|token(?!i[zs])|credential`;
+const KEY_VALUE = new RegExp(String.raw`(${KEY_WORD}|(?:api|access|auth|account|private|encryption|signing|license|app|master|client|service|ssh|session|webhook)[_ -]?key|[_-]key)([\w.-]{0,40}[\\"'\x60\]]{0,3})(\s*(?::=|=>|[:=])\s*|\s+is\s+|\s+|,)(?:\\{0,3}(["'\x60])((?:(?!\4)[ -~]){6,200})\4|((?:(?!["'\x60<>{},;])[!-~]){6,200}))`, 'gi');
+const NOT_A_VALUE = /^((process|os|env|self|this|config|string|required|optional|undefined|boolean|number|false|return)\b|\$\{|\$\(|\$[A-Z_][A-Z0-9_]*$|\$[a-z_]+$|%[A-Z_]+%$|your[ _-]|\*+$|\.+$|x+$|<.*>$)/;
+/** Whether a match of KEY_VALUE is a value, and not a variable, a call, a number or a word in a sentence. */
+function isKeyValue([, word, rest, between, quote, quoted, bare]) {
+  const v = quoted ?? bare;
+  if (NOT_A_VALUE.test(v)) return false;
+  const mixed = /\d/.test(v) && /[A-Za-z]/.test(v);
+  if (/^[_-]key$/i.test(word)) return /[:=]/.test(between) && mixed && v.length >= 12 && !v.includes(' ');
+  if (!/[:=]/.test(between)) return mixed && !/^pass$/i.test(word);
+  if (/^(pass|pwd)/i.test(word) && quote) return true;
+  if (/^[A-Z_-]+$/.test(word) && between === '=') return !/^[\d._]+$/.test(v);
+  if (quote) return !v.includes(' ') && !/^[\d._]+$/.test(v);
+  if (/^[A-Za-z_$][\w$.]*[([]/.test(v)) return false;
+  const name = v.replace(/[)\].]+$/, '');
+  if (/^[A-Za-z_$][A-Za-z_$]*(\.[A-Za-z_$]+)+$/.test(name)) return false;
+  if (/^[A-Za-z_$]+$/.test(name)) return !/^s\b/i.test(rest) && !new RegExp(KEY_WORD + '|key', 'i').test(name) && !/^\s+=/.test(between);
+  return !/^[\d._]+$/.test(name) || /^(pass|pwd)/i.test(word);
+}
 
 const now = () => new Date().toISOString();
 const rand = () => crypto.randomBytes(6).toString('hex');
-const isKeyWord = (m) => {
-  if (NOT_A_VALUE.test(m[2])) return false;
-  const mixed = /\d/.test(m[2]) && /[A-Za-z]/.test(m[2]);
-  return /[:=]/.test(m[0].slice(m[1].length, -m[2].length)) ? mixed || /^(pass|pwd)/i.test(m[1]) : mixed;
-};
-const keyInText = (s) => KEY_TEXT.test(s) || [...s.matchAll(KEY_VALUE)].some(isKeyWord);
+const keyInText = (s) => KEY_TEXT.test(s) || KEY_COLUMN.test(s) || [...s.matchAll(KEY_VALUE)].some(isKeyValue);
 const keyInBytes = (b) => {
   const s = b.toString('latin1');
-  return keyInText(s) || (s.includes('\0') && keyInText(s.replaceAll('\0', '')));
+  return keyInText(s) || (s.includes('</') && keyInText(s.replace(/<[^<>]{0,500}>/g, '\n'))) || (s.includes('\0') && keyInText(s.replaceAll('\0', '')));
 };
 const lstat = (p) => { try { return fs.lstatSync(p, { bigint: true }); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null; throw e; } };
 const isFolder = (p) => !!lstat(p)?.isDirectory();
@@ -242,7 +258,8 @@ function load() {
   }
   return { files, tasks, damaged };
 }
-const hasCopy = (r) => { const st = r && lstat(r.copy); return !!st && st.isFile() && String(st.size) === r.size; };
+// A copy in a folder that is no longer the copies folder does not count.
+const hasCopy = (r) => { const st = r?.copy.startsWith(COPIES + path.sep) && lstat(r.copy); return !!st && st.isFile() && String(st.size) === r.size; };
 const oneDisk = () => fs.statSync(ROOT).dev === fs.statSync(COPIES).dev;
 const deletionOn = () => { try { return fs.readFileSync(SWITCH, 'utf8') === ROOT; } catch { return false; } };
 
@@ -297,7 +314,7 @@ function* walk(rel) {
     if (e.name.includes('\ufffd')) yield { rel: r, why: 'its name cannot be read', failed: true };
     else if (e.isSymbolicLink()) yield { rel: r, why: 'it is a link' };
     else if (e.isDirectory() && REBUILT.test(e.name)) yield { rel: r, why: 'packages, caches and Git folders are left out' };
-    else if (KEY_NAME.test(e.name)) yield { rel: r, why: 'its name looks like a key or login' };
+    else if (KEY_NAME.test(e.name) && !(e.isDirectory() && /^(auth|tokens?|cookies?)$/i.test(e.name))) yield { rel: r, why: 'its name looks like a key or login' };
     else if (e.isDirectory()) yield* walk(r);
     else if (e.isFile()) yield { rel: r };
     else yield { rel: r, why: 'it is not a regular file' };
@@ -485,7 +502,11 @@ function remove(rel, r) {
   if (!hasCopy(r)) return 'no copy';
   if (holds(ROOT, r.copy)) return 'its copy is inside the work folder';
   const abs = path.join(ROOT, rel);
-  // Out of the way first: whatever another program saves under this name from now on is a different file.
+  const open = 'a program still has it open';
+  const differs = 'it is not the same as its copy; run finish again';
+  if (inUse(abs)) return open;
+  if (!same(abs, r.copy)) return differs;
+  // Now out of the way first: whatever another program saves under this name from now on is a different file.
   const moved = path.join(ROOT, MOVING, rand(), rel);
   fs.mkdirSync(path.dirname(moved), { recursive: true, mode: 0o700 });
   fs.renameSync(abs, moved);
@@ -493,13 +514,15 @@ function remove(rel, r) {
   try {
     const before = lstat(moved);
     if (!before?.isFile()) why = 'it is not a regular file';
-    else if (inUse(moved)) why = 'a program still has it open';
-    else if (!same(moved, r.copy)) why = 'it is not the same as its copy; run finish again';
+    else if (inUse(moved)) why = open;
+    else if (!same(moved, r.copy)) why = differs;
     else if (stamp(lstat(moved)) !== stamp(before)) why = 'it changed just now';
     else if (!deletionOn()) why = 'deletion was switched off';
     else { fs.unlinkSync(moved); return ''; }
   } catch (e) { why = e.message; }
-  if (lstat(moved) && !moveTo(moved, abs)) why += '; a new file took its name, so it is now ' + moved;
+  try {
+    if (lstat(moved) && !moveTo(moved, abs)) why += '; a new file took its name, so it is now ' + moved;
+  } catch (e) { why += '; it could not be moved back (' + e.message + '), so it is now ' + moved; }
   return why;
 }
 function prune(names) {

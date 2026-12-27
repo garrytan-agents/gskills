@@ -96,6 +96,21 @@ test('a file is deleted only while its copy has the same bytes', () => {
   expect(fs.readFileSync(join(x.b, 'new', 't', 'changed'), 'utf8')).toBe('second version!');
 });
 
+test('a copy in an earlier copies folder does not count', () => {
+  const x = box();
+  const f = x.put('t/a.txt', 'body');
+  x.finished('t');
+  x.ok('allow-delete', 'on');
+  x.env.TASK_KEEPER_COPIES = join(x.b, 'second');
+  expect(x.ok('prune', 't')).toContain('deleted 0');
+  expect(x.ok('finish', 't')).toContain('checked 2 new');
+  expect(x.ok('prune', 't')).toContain('deleted 2');
+  expect(fs.existsSync(f)).toBe(false);
+  fs.rmSync(join(x.b, 'copies'), { recursive: true });
+  x.ok('restore', 't');
+  expect(fs.readFileSync(f, 'utf8')).toBe('body');
+});
+
 test('an unfinished task, an open file and a copy that is the file itself stay', async () => {
   const x = box();
   const a = x.put('a/a.txt', 'body');
@@ -138,8 +153,25 @@ test('keys and logins are never copied, whatever holds them, and stay on disk', 
   for (const [name, body] of Object.entries(held)) x.put('t/' + name, body);
   const fine = ['t/report.md', 't/data.csv', 't/tokenizer.json', 't/authors.json', 't/table.xlsx'];
   for (const f of fine) x.put(f, f.endsWith('xlsx') ? zip('sheet.xml', 'region,total') : 'the token count went up; author names below');
+  const lines = [
+    'SECRET_KEY = "V"', 'DB_PASSWORD_PROD = "V"', 'API_TOKEN_PROD=V', 'APP_KEY=base64:V', 'RESEND_KEY=re_V', '{"dbPassword": "V"}', '{"a":"{\\"password\\": \\"V\\"}"}',
+    'password = "V(3)"', 'password = "my 4 V ran"', 'password = "$V!"', 'password = "oscarV"', 'api_key = "envV"', 'PASSWORD=V(3)', 'jwt_secret: V', 'password: V',
+    'JWT_SECRET=supersecretsigningkey', 'api_key=abcdefghijklmnopqrstuvwxyz', 'password,V', 'site,user,password\nexample.com,me,V', '| site | password |', 'Authorization: Basic V==', 'curl -u me:V https://example.com',
+    'BEARER VVVV', 'client-key-data: V', '<td>password</td><td>V</td>', 'the password is V', 'postgres://me:V@example.com/x',
+  ];
+  lines.forEach((l, i) => { held['line-' + i] = l.replaceAll('V', secret); });
+  for (const n of ['server.der', 'cert.pkcs12', 'access_tokens.db', 'cookies.sqlite-wal', 'logins.json', '.envrc', 'kubeconfig.yaml']) held[n] = 'x';
+  held['book.xlsx'] = zip('xl/sharedStrings.xml', '<t>password</t></si><si><t>' + secret + '</t>');
+  for (const [name, body] of Object.entries(held)) x.put('t/' + name, body);
+  const code = {
+    'a.py': 'token = os.environ["TOKEN"]\nclient = Client(api_key=api_key, token=get_token())\npassword = getpass()\n', 'b.ts': 'type A = { token: string; secret: SecretStr };\nconst t = response.token;\n',
+    'c.json': '{"input_tokens": 1234567, "tokenizer": "bert-base-uncased"}', 'd.sh': 'curl -H "Authorization: Bearer $TOKEN" https://example.com\nexport API_KEY=$API_KEY\n', 'auth/e.md': 'the pass rate is 95 percent; passengers: Johnson',
+  };
+  for (const [name, body] of Object.entries(code)) { x.put('t/' + name, body); fine.push('t/' + name); }
   x.ok('allow-delete', 'on');
   x.finished('t');
+  const leftOut = x.ok('status');
+  for (const name of Object.keys(held)) expect(leftOut, name + ': ' + String(held[name]).slice(0, 60)).toContain('t/' + name.split('/')[0] + ':');
   const kept = x.copies();
   expect(kept).toHaveLength(fine.length + 1);
   expect(kept.some((c) => c.includes(secret) || c.includes('ABCDEFGHIJKLMNOP'))).toBe(false);
