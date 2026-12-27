@@ -1,0 +1,14 @@
+{
+  "$schema": "../docs/schemas/provenance.v1.schema.json",
+  "schema_version": 1,
+  "authored_by": "human",
+  "updated_at": "2026-12-27",
+  "do_not_use_when": [
+    "Move one large folder off this computer, or \"restore a project from a restic archive\" (use archive-data or restore-data instead).",
+    "Protect a whole self-hosted agent: \"back up my agent\" (use brain-backup instead).",
+    "Choose where a brain's large files are stored (use brain-storage instead).",
+    "Tidy a to-do list: \"clean up my task list\", \"what is still open on my to-do list\", \"mark this task as done\" (use task-hygiene or daily-task-manager instead).",
+    "Tidy code checkouts: \"clean up old worktrees and branches\" (use repo-dev instead).",
+    "Export notes as a zip folder to share (use brain-export instead)."
+  ]
+}

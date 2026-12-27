@@ -1,0 +1,15 @@
+// Routing eval fixtures for skills/task-keeper. Requests that need it, requests that belong to a neighbour, and requests that need no skill.
+{"intent":"keep a written method for this task so I can do it again later","expected_skill":"task-keeper"}
+{"intent":"write down how to do this task again, and what did not work","expected_skill":"task-keeper"}
+{"intent":"copy the files of this task, check each copy, and only then clean up the work folder","expected_skill":"task-keeper"}
+{"intent":"clean up my old task files, but only the ones with a checked copy","expected_skill":"task-keeper"}
+{"intent":"search my old task methods to see how I did this kind of job before","expected_skill":"task-keeper"}
+{"intent":"put back a task folder that was cleaned out last week from its checked copy","expected_skill":"task-keeper"}
+{"intent":"archive this 20 GB footage folder into cold storage and delete the local copy","expected_skill":"archive-data","ambiguous_with":["task-keeper"]}
+{"intent":"back up my entire self-hosted agent brain into encrypted restic and prove a cold restore","expected_skill":"brain-backup","ambiguous_with":["task-keeper"]}
+{"intent":"set which storage tier my brain files use for large binaries","expected_skill":"brain-storage","ambiguous_with":["task-keeper"]}
+{"intent":"clean up my task list and tell me what is still open","expected_skill":"task-hygiene","ambiguous_with":["task-keeper"]}
+{"intent":"what is the weather in Seattle tomorrow","expected_skill":null}
+{"intent":"write a short thank-you note to the speaker from Tuesday's panel","expected_skill":null}
+{"intent":"back me up in this argument with the team","expected_skill":null}
+{"intent":"delete the last paragraph","expected_skill":null}

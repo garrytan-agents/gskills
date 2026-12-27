@@ -201,6 +201,7 @@ export const LISTS: Record<string, string[]> = {
     "supabase-hybrid-connections",
     "system-load",
     "task-hygiene",
+    "task-keeper",
     "techmeme",
     "technical-drawing-giesecke",
     "technical-seo-audit",
