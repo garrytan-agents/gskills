@@ -57,7 +57,7 @@ const KEY_NAME = new RegExp('^(' + [
 ].join('|') + ')$', 'i');
 const KEY_TEXT = new RegExp([
   '-----BEGIN [A-Z ]*PRIVATE KEY', 'PuTTY-User-Key-File', 'AGE-SECRET-KEY-1',
-  String.raw`\bgh[pousr]_[A-Za-z0-9]{30}`, 'github_pat_[A-Za-z0-9_]{40}', 'glpat-[A-Za-z0-9_-]{20}',
+  String.raw`\bgh[pousr]_[A-Za-z0-9]{30}`, String.raw`github[_]pat_[A-Za-z0-9_]{40}`, 'glpat-[A-Za-z0-9_-]{20}',
   String.raw`\bsk-[A-Za-z0-9_-]{32}`, String.raw`\b[sr]k_(live|test)_[A-Za-z0-9]{16}`, String.raw`\bA(KIA|SIA)[0-9A-Z]{16}`,
   'xox[a-z]-[A-Za-z0-9-]{10}', 'xapp-[A-Za-z0-9-]{20}', 'hooks\\.slack\\.com/services/\\w', 'AIza[0-9A-Za-z_-]{35}', 'ya29\\.[A-Za-z0-9_-]{20}',
   'npm_[A-Za-z0-9]{36}', 'hf_[A-Za-z0-9]{30}', 'tskey-[a-z]+-[A-Za-z0-9-]{10}', String.raw`SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16}`,
