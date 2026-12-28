@@ -1314,12 +1314,15 @@ const SLUG_SUBJECT_STATUS_RE = /^(?:is|was|did|has)\s+(?:the\s+)?([a-z][a-z0-9]*
 const SLUG_STATUS_VERB_RE = /^(?:[a-z]{2,}ing|been|finish|finished|wrap|wrapped|conclude|concluded|complete|completed|done|active|running|paused|stopped|clear|cleared|place|placed|approve|approved|remove|removed|rewrite|rewrote|open|opened|merge|merged|send|sent|deploy|deployed|publish|published|export|exported|delete|deleted|update|updated|build|built|compile|compiled|generate|generated|recalculate|screen|decode|probe|scan|check|inspect|read|write|crawl|bundle|render|process|extract|gather|compute|modify|archive|upload|download|fetch|capture|sync|start|started|run|ran|trigger|triggered|execute|executed|fail|failed|pass|passed|succeed|succeeded|crash|crashed|hang|hung|stall|stalled)$/i;
 const NON_SLUG_PREFIX_RE = /^(?:high|low|real|self|cross|full|open|long|short|non|pre|post|sub|multi|read|well|half|one|two|three|first|second|third|best|top|all|end|front|back|side|in|out|up|down|off|on|auto|co|re)-/i;
 
+// "Are my scheduled jobs running?" asks for a check of jobs that run on their own, not how far the agent is.
+const STANDING_JOBS_RE = /^(?!.*\b(?:you|we)\b).*\b(?:cron\s?jobs?|crontab|automations|(?:scheduled|nightly|overnight|hourly|daily|weekly|monthly|recurring|automated)\s+(?:[a-z0-9_-]+\s+)?(?:jobs?|tasks?|runs?|scripts?|workflows?|agents?|stuff|things))\b(?!-)/i;
+
 function matchesOpenSubjectStatusInterrogative(
   norm: string,
   hasKnownSlug?: (slug: string) => boolean,
 ): boolean {
   if (norm.length > 320 || !norm.endsWith('?')) return false;
-  if (REQUEST_TO_ACT_RE.test(norm) || QUALITY_EVAL_QUESTION_RE.test(norm)) return false;
+  if (REQUEST_TO_ACT_RE.test(norm) || QUALITY_EVAL_QUESTION_RE.test(norm) || STANDING_JOBS_RE.test(norm)) return false;
   const coreQ = norm.replace(CONVERSATIONAL_PREFACE_RE, '').trim() || norm;
   if (NON_STATUS_QUESTION_LEAD_RE.test(norm) || NON_STATUS_QUESTION_LEAD_RE.test(coreQ)) return false;
   const wordCount = coreQ.split(/\s+/).length;
@@ -1350,6 +1353,8 @@ function matchesOpenSubjectStatusInterrogative(
 }
 
 const UNSCOPED_HIGH_IMPACT_IMPERATIVE_RE = /^(?:please\s+)?(?:force\s+push|share|publish|send|email|post|deploy|push|merge|delete|remove|drop|wipe|purge|overwrite|edit|modify|write|sign|approve|submit|upload|export|download|buy|purchase|order|pay|wire|charge|execute|run|flash|install|revoke|rotate|terminate|kill|destroy|reset|rebase|scrub|transfer)(?:\s+[a-z0-9._-]{2,24}){0,2}\s+(?:right\s+now|right\s+away|now|immediately|asap)[.!]*$/i;
+// The whole message is an order about something it does not name ("follow through on that item now"): no skill can be read from it.
+const UNNAMED_REFERENT_IMPERATIVE_RE = /^(?:please\s+)?(?:follow\s+(?:through|up)\s+(?:on|with)|carry\s+(?:on\s+with|out)|take\s+care\s+of|(?:go|move)\s+ahead\s+with|proceed\s+with|kick\s+off|(?:finish|wrap)(?:\s+(?:up|off))?|complete|continue|execute|do|run|start|trigger)\s+(?:it|(?:that|this)(?:\s+(?:(?:open|pending|paused|remaining|next|last)\s+)?(?:step|item|task|action|thing|one))?)(?:\s+(?:right\s+now|right\s+away|now|immediately|asap))?[.!]*$/i;
 const SCOPE_PREPOSITION_RE = /\b(?:to|from|in|into|on|for|at|with|of|using|under|against|about|by|as|via|across|between)\b/i;
 
 /**
@@ -1386,6 +1391,8 @@ export function classifyStandaloneAbstention(
       return 'unscoped_imperative';
     }
   }
+
+  if (UNNAMED_REFERENT_IMPERATIVE_RE.test(norm)) return 'unscoped_imperative';
 
   return null;
 }
