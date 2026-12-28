@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- New `web-artifact` skill, in the `documents` set. Ask for a planner, a calculator, a comparison or a dashboard and your agent makes one page you can use on a phone, in one file that works offline, and tries it in a browser before you get it.
+
+- New `choice-page` skill, in `work-habits`. When your agent needs several decisions from you, it puts them on one page with a recommendation for each. You pick, copy the answer and paste it back.
+
+- New `user-test-and-polish` skill, in `coding`. Your agent walks through your web page or app in a browser the way different people would, on phone and laptop sizes, also with a slow or missing connection, then fixes what got in the way and walks it again.
+
+- New `product-naming` skill, in `writing`. Names for a product, with who already uses each one and what stands against it.
+
+- New `page-limit-trim` skill, in `documents`. Gets a document under a page limit without losing a number, a date or a promise, and shows what was cut.
+
+- New `build-travel-taste-skill` skill, in `events`. Tell it places you loved and didn't, and it writes a private travel skill for you that explains why a new place would or wouldn't suit you.
+
 ## 1.6.0 (2026-12-29)
 
 - `context-usage` no longer gives a total it can't prove. On an OpenClaw in use for months it could take a request from the middle of a conversation for the first one, because OpenClaw had cleared or packed the older messages. Now the log has to go back without a gap to where the conversation began; otherwise another conversation is taken, and if none will do, the total is "not known". When less than 80% of a total is explained, the first sentence says how much is explained and that the rest isn't known. For an older Codex it also says why: that version doesn't write its tools into its log. And it reads only the days you ask about, so a 6 GB database takes seconds instead of half a minute and a tenth of the memory. `cost-audit` and `outcome-audit` read less in the same way.
